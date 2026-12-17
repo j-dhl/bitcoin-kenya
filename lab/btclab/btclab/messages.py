@@ -9,7 +9,9 @@ import ipaddress
 import struct
 from dataclasses import dataclass, field
 
-from .encoding import DecodeError, Reader, encode_compact_size, encode_var_str, pack
+from .encoding import (
+    DecodeError, Reader, encode_compact_size, encode_var_str, hash256, pack,
+)
 
 PROTOCOL_VERSION = 70016
 SERVICES_NODE_NETWORK = 1
@@ -18,6 +20,8 @@ SERVICES_NODE_WITNESS = 1 << 3
 MAX_ADDR = 1000
 MAX_INV = 50_000
 MAX_USER_AGENT = 256
+MAX_HEADERS = 2000
+MAX_LOCATOR = 101
 
 INV_ERROR = 0
 INV_TX = 1
@@ -117,6 +121,24 @@ class Ping:
 
 
 @dataclass(frozen=True, slots=True)
+class Pong(Ping):
+    """Same payload as ping: the nonce being answered."""
+
+
+@dataclass(frozen=True, slots=True)
+class Empty:
+    """Payload-less messages: verack, getaddr, sendheaders, wtxidrelay, mempool."""
+
+    def encode(self) -> bytes:
+        return b""
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "Empty":
+        Reader(payload).expect_end()
+        return cls()
+
+
+@dataclass(frozen=True, slots=True)
 class Inventory:
     kind: int
     hash: bytes
@@ -182,3 +204,136 @@ class SendCmpct:
         r.expect_end()
         return cls(flag == 1, version)
 
+
+@dataclass(frozen=True, slots=True)
+class FeeFilter:
+    """BIP133: minimum fee rate, in satoshis per 1000 virtual bytes."""
+
+    feerate: int
+
+    def encode(self) -> bytes:
+        return pack("i64", self.feerate)
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "FeeFilter":
+        r = Reader(payload)
+        feerate = r.i64()
+        r.expect_end()
+        if feerate < 0:
+            raise DecodeError("negative feefilter")
+        return cls(feerate)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockHeader:
+    """The 80-byte block header. Hashes are in internal (little-endian) byte order."""
+
+    version: int
+    prev_block: bytes
+    merkle_root: bytes
+    timestamp: int
+    bits: int
+    nonce: int
+
+    SIZE = 80
+
+    def encode(self) -> bytes:
+        if len(self.prev_block) != 32 or len(self.merkle_root) != 32:
+            raise ValueError("prev_block and merkle_root must be 32 bytes")
+        return (pack("i32", self.version) + self.prev_block + self.merkle_root
+                + pack("u32", self.timestamp) + pack("u32", self.bits) + pack("u32", self.nonce))
+
+    @classmethod
+    def read(cls, r: Reader) -> "BlockHeader":
+        return cls(r.i32(), r.read(32), r.read(32), r.u32(), r.u32(), r.u32())
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "BlockHeader":
+        r = Reader(payload)
+        h = cls.read(r)
+        r.expect_end()
+        return h
+
+    def hash(self) -> bytes:
+        return hash256(self.encode())
+
+
+@dataclass(frozen=True, slots=True)
+class GetHeaders:
+    """Used for both getheaders and getblocks. A zero stop hash means "as many as allowed"."""
+
+    version: int
+    locator: tuple[bytes, ...]
+    stop_hash: bytes = b"\x00" * 32
+
+    def encode(self) -> bytes:
+        if len(self.locator) > MAX_LOCATOR:
+            raise ValueError("locator too long")
+        if any(len(h) != 32 for h in (*self.locator, self.stop_hash)):
+            raise ValueError("hashes must be 32 bytes")
+        return (pack("u32", self.version) + encode_compact_size(len(self.locator))
+                + b"".join(self.locator) + self.stop_hash)
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "GetHeaders":
+        r = Reader(payload)
+        version = r.u32()
+        n = r.count(MAX_LOCATOR)
+        locator = tuple(r.read(32) for _ in range(n))
+        stop = r.read(32)
+        r.expect_end()
+        return cls(version, locator, stop)
+
+
+@dataclass(frozen=True, slots=True)
+class Headers:
+    """Each header is followed by a transaction count, which is always 0 in headers."""
+
+    headers: tuple[BlockHeader, ...] = field(default_factory=tuple)
+
+    def encode(self) -> bytes:
+        if len(self.headers) > MAX_HEADERS:
+            raise ValueError("too many headers")
+        return encode_compact_size(len(self.headers)) + b"".join(
+            h.encode() + b"\x00" for h in self.headers)
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "Headers":
+        r = Reader(payload)
+        n = r.count(MAX_HEADERS)
+        out = []
+        for _ in range(n):
+            out.append(BlockHeader.read(r))
+            if r.compact_size() != 0:
+                raise DecodeError("headers entry has a non-zero transaction count")
+        r.expect_end()
+        return cls(tuple(out))
+
+
+# Command name -> payload codec. inv, getdata and notfound share one layout,
+# as do getheaders and getblocks.
+CODECS: dict[str, type] = {
+    "version": Version,
+    "verack": Empty,
+    "ping": Ping,
+    "pong": Pong,
+    "inv": InvMessage,
+    "getdata": InvMessage,
+    "notfound": InvMessage,
+    "addr": Addr,
+    "getaddr": Empty,
+    "sendcmpct": SendCmpct,
+    "sendheaders": Empty,
+    "wtxidrelay": Empty,
+    "mempool": Empty,
+    "feefilter": FeeFilter,
+    "getheaders": GetHeaders,
+    "getblocks": GetHeaders,
+    "headers": Headers,
+}
+
+
+def decode_payload(command: str, payload: bytes):
+    """Decode a payload by command name. Unknown commands raise KeyError so callers
+    can ignore them, as nodes must for forward compatibility."""
+    return CODECS[command].decode(payload)
